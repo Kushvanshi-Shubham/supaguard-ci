@@ -1,5 +1,5 @@
 name: "rlsguard — Supabase Security Auditor"
-description: "Scans SQL migrations, Edge Functions, config.toml, and frontend bundles for RLS bypasses and secret leaks."
+description: "Scans SQL migrations, Edge Functions, config.toml, and frontend code for RLS gaps and secret leaks."
 author: "Shubham Kushvanshi"
 inputs:
   path:
@@ -15,6 +15,9 @@ runs:
   steps:
     - name: Run rlsguard
       shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        FAIL_ON: ${{ inputs.fail-on }}
       run: |
-        python3 "${{ github.action_path }}/rlsguard.py" "${{ inputs.path }}" --format markdown --fail-on "${{ inputs.fail-on }}" >> "$GITHUB_STEP_SUMMARY"
-        python3 "${{ github.action_path }}/rlsguard.py" "${{ inputs.path }}" --format text --fail-on "${{ inputs.fail-on }}"
+        python3 "$GITHUB_ACTION_PATH/rlsguard.py" "$SCAN_PATH" --format markdown --fail-on none >> "$GITHUB_STEP_SUMMARY"
+        python3 "$GITHUB_ACTION_PATH/rlsguard.py" "$SCAN_PATH" --format text --fail-on "$FAIL_ON"

@@ -57,154 +57,257 @@ def line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-def scan_sql_migrations(root: Path) -> List[Finding]:
-    findings: List[Finding] = []
-    created_tables: dict[str, tuple[str, int]] = {}
-    rls_enabled: set[str] = set()
+def blank(text: str) -> str:
+    """Replace text with spaces, keeping newlines so line numbers stay right."""
+    return re.sub(r"[^\n]", " ", text)
 
-    sql_files = sorted(
-        p for p in iter_files(root)
-        if p.suffix.lower() == ".sql"
+
+SQL_TOKENS = re.compile(
+    r"--[^\n]*"                                   # line comment
+    r"|/\*[\s\S]*?\*/"                            # block comment
+    r"|(?P<dollar>\$(?:[A-Za-z_]\w*)?\$)[\s\S]*?(?P=dollar)"  # function body
+    r"|'(?:[^']|'')*'"                            # string
+    r'|"(?:[^"]|"")*"'                            # quoted name
+)
+
+
+def split_sql(text: str):
+    """Yield (statement, offset) with comments, strings and function bodies blanked."""
+    clean = SQL_TOKENS.sub(
+        lambda m: m.group(0) if m.group(0)[0] == '"' else blank(m.group(0)), text
     )
+    # Hide semicolons inside quoted names so they do not split a statement.
+    safe = re.sub(r'"(?:[^"]|"")*"', lambda m: m.group(0).replace(";", "_"), clean)
+    start = 0
+    for part in safe.split(";"):
+        lead = len(part) - len(part.lstrip())
+        if part.strip():
+            yield part.strip(), start + lead
+        start += len(part) + 1
 
-    for path in sql_files:
-        text = path.read_text(encoding="utf-8", errors="ignore")
+
+IDENT = r'(?:"(?:[^"]|"")+"|[A-Za-z_][\w$]*)'
+QNAME = rf"(?P<name>{IDENT}(?:\s*\.\s*{IDENT})?)"
+RE_TABLE = re.compile(rf"CREATE\s+(?:UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{QNAME}", re.I)
+RE_DROP = re.compile(r"DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?P<names>[\s\S]+)", re.I)
+RE_ALTER = re.compile(rf"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{QNAME}\s*(?P<rest>[\s\S]*)", re.I)
+RE_POLICY = re.compile(rf"CREATE\s+POLICY\s+(?P<policy>{IDENT})\s+ON\s+{QNAME}(?P<rest>[\s\S]*)", re.I)
+RE_DROP_POLICY = re.compile(rf"DROP\s+POLICY\s+(?:IF\s+EXISTS\s+)?(?P<policy>{IDENT})\s+ON\s+{QNAME}", re.I)
+RE_FUNCTION = re.compile(rf"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+{QNAME}", re.I)
+
+
+def ident(name: str) -> str:
+    return name[1:-1] if name.startswith('"') else name.lower()
+
+
+def qualified(name: str) -> str:
+    """Return schema.table; names without a schema are treated as public."""
+    parts = [ident(p) for p in re.findall(IDENT, name)]
+    return ".".join(parts if len(parts) == 2 else ["public", parts[0]])
+
+
+def project_of(path: Path) -> Path:
+    """Nearest `supabase` folder, or the file's own folder if there is none."""
+    return next((p for p in path.parents if p.name.lower() == "supabase"), path.parent)
+
+
+def scan_sql_migrations(root: Path) -> List[Finding]:
+    # One repo can hold several apps, so each project is checked on its own.
+    projects: dict[Path, List[Path]] = {}
+    for path in iter_files(root):
+        if path.suffix.lower() == ".sql":
+            projects.setdefault(project_of(path), []).append(path)
+    return [f for paths in projects.values() for f in scan_sql_project(root, sorted(paths))]
+
+
+def scan_sql_project(root: Path, paths: List[Path]) -> List[Finding]:
+    findings: List[Finding] = []
+    # Files are replayed in name order, so later changes override earlier ones.
+    tables: dict[str, tuple[str, int]] = {}
+    rls_enabled: set[str] = set()
+    policies: dict[tuple[str, str], Finding] = {}
+
+    for path in paths:
+        text = path.read_text(encoding="utf-8-sig", errors="ignore")
         rpath = rel_path(path, root)
 
-        # 1. Track CREATE TABLE statements in public schema (or unqualified)
-        for m in re.finditer(
-            r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?",
-            text,
-            re.IGNORECASE,
-        ):
-            tname = m.group(1).lower()
-            created_tables[tname] = (rpath, line_of(text, m.start()))
+        for stmt, offset in split_sql(text):
+            lnum = line_of(text, offset)
 
-        # 2. Track ALTER TABLE ... ENABLE ROW LEVEL SECURITY
-        for m in re.finditer(
-            r"ALTER\s+TABLE\s+(?:ONLY\s+)?(?:public\.)?\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY",
-            text,
-            re.IGNORECASE,
-        ):
-            rls_enabled.add(m.group(1).lower())
-
-        # 3. Overly permissive RLS policies: USING (true) / WITH CHECK (true)
-        for m in re.finditer(
-            r"CREATE\s+POLICY\s+[\s\S]{0,600}?;",
-            text,
-            re.IGNORECASE,
-        ):
-            stmt = m.group(0)
-            lnum = line_of(text, m.start())
-            if re.search(r"\b(FOR\s+ALL|FOR\s+INSERT|FOR\s+UPDATE|FOR\s+DELETE)\b", stmt, re.IGNORECASE):
-                if re.search(r"(USING|WITH\s+CHECK)\s*\(\s*true\s*\)", stmt, re.IGNORECASE):
+            if m := RE_TABLE.match(stmt):
+                name = qualified(m["name"])
+                if name.startswith("public."):
+                    tables.setdefault(name, (rpath, lnum))
+            elif m := RE_DROP.match(stmt):
+                for part in m["names"].split(","):
+                    found = re.match(rf"\s*{QNAME}", part)
+                    if not found:
+                        continue
+                    name = qualified(found["name"])
+                    tables.pop(name, None)
+                    rls_enabled.discard(name)
+                    for key in [k for k in policies if k[0] == name]:
+                        del policies[key]
+            elif m := RE_ALTER.match(stmt):
+                name = qualified(m["name"])
+                if re.search(r"\bENABLE\s+ROW\s+LEVEL\s+SECURITY", m["rest"], re.I):
+                    rls_enabled.add(name)
+                elif re.search(r"\bDISABLE\s+ROW\s+LEVEL\s+SECURITY", m["rest"], re.I):
+                    rls_enabled.discard(name)
+            elif m := RE_DROP_POLICY.match(stmt):
+                policies.pop((qualified(m["name"]), ident(m["policy"])), None)
+            elif m := RE_POLICY.match(stmt):
+                key = (qualified(m["name"]), ident(m["policy"]))
+                finding = check_policy(m["rest"], stmt, rpath, lnum)
+                if finding:
+                    policies[key] = finding
+            elif m := RE_FUNCTION.match(stmt):
+                if re.search(r"\bSECURITY\s+DEFINER\b", stmt, re.I) and not re.search(r"\bSET\s+search_path\b", stmt, re.I):
                     findings.append(Finding(
-                        severity="P0",
-                        rule_id="RLS002",
-                        title="Unrestricted write/all RLS policy using literal true",
+                        severity="P1",
+                        rule_id="SQL001",
+                        title="SECURITY DEFINER function missing fixed search_path",
                         file=rpath,
                         line=lnum,
-                        evidence=stmt.replace("\n", " ")[:140].strip(),
-                        fix="Replace `true` with an explicit ownership check such as `auth.uid() = user_id` or restrict `TO service_role`.",
-                    ))
-            elif re.search(r"\bFOR\s+SELECT\b", stmt, re.IGNORECASE) and re.search(r"USING\s*\(\s*true\s*\)", stmt, re.IGNORECASE):
-                if not re.search(r"\bTO\s+(authenticated|service_role)\b", stmt, re.IGNORECASE):
-                    findings.append(Finding(
-                        severity="P2",
-                        rule_id="RLS003",
-                        title="Public SELECT policy allows anonymous full-table read",
-                        file=rpath,
-                        line=lnum,
-                        evidence=stmt.replace("\n", " ")[:140].strip(),
-                        fix="Confirm this table is intentionally public; otherwise add `TO authenticated` and a tenant/owner filter.",
+                        evidence=f"Function `{m['name']}` runs with elevated privileges without `SET search_path`.",
+                        fix="Add `SET search_path = ''` and use full names such as `public.my_table` inside the function.",
                     ))
 
-        # 4. SECURITY DEFINER functions missing SET search_path
-        for m in re.finditer(
-            r"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+([a-zA-Z0-9_.\"]+)\s*\([\s\S]{0,1200}?\bLANGUAGE\b[\s\S]{0,400}?;",
-            text,
-            re.IGNORECASE,
-        ):
-            fn_block = m.group(0)
-            if re.search(r"SECURITY\s+DEFINER", fn_block, re.IGNORECASE) and not re.search(r"SET\s+search_path", fn_block, re.IGNORECASE):
-                findings.append(Finding(
-                    severity="P1",
-                    rule_id="SQL001",
-                    title="SECURITY DEFINER function missing fixed search_path",
-                    file=rpath,
-                    line=line_of(text, m.start()),
-                    evidence=f"Function `{m.group(1)}` runs with elevated privileges without `SET search_path`.",
-                    fix="Add `SET search_path = public, pg_temp` to prevent search_path hijacking.",
-                ))
-
-    # Emit RLS001 for tables created without ENABLE ROW LEVEL SECURITY
-    for tname, (rpath, lnum) in sorted(created_tables.items()):
-        if tname not in rls_enabled:
+    findings.extend(policies.values())
+    for name, (rpath, lnum) in sorted(tables.items()):
+        if name not in rls_enabled:
             findings.append(Finding(
                 severity="P0",
                 rule_id="RLS001",
-                title=f"Table `{tname}` created without Row Level Security enabled",
+                title=f"Table `{name}` created without Row Level Security enabled",
                 file=rpath,
                 line=lnum,
-                evidence=f"CREATE TABLE {tname} found with no matching ENABLE ROW LEVEL SECURITY.",
-                fix=f"Run `ALTER TABLE public.{tname} ENABLE ROW LEVEL SECURITY;` and add explicit least-privilege policies.",
+                evidence=f"CREATE TABLE {name} found, and RLS is not enabled after the last migration.",
+                fix=f"Run `ALTER TABLE {name} ENABLE ROW LEVEL SECURITY;` and add explicit least-privilege policies.",
             ))
-
     return findings
+
+
+def check_policy(rest: str, stmt: str, rpath: str, lnum: int) -> Finding | None:
+    roles = re.search(r"\bTO\s+([\w\s,\"]+?)(?=\s+USING\b|\s+WITH\b|\s*$)", rest, re.I)
+    names = {ident(r.strip()) for r in roles[1].split(",")} if roles else {"public"}
+    # These roles are server-side only, so an open policy adds no exposure.
+    if names <= {"service_role", "postgres", "supabase_admin", "supabase_auth_admin"}:
+        return None
+    if re.search(r"\bAS\s+RESTRICTIVE\b", rest, re.I):
+        return None
+    command = re.search(r"\bFOR\s+(ALL|SELECT|INSERT|UPDATE|DELETE)\b", rest, re.I)
+    command_name = command[1].upper() if command else "ALL"  # Postgres default
+    if not re.search(r"\b(USING|CHECK)\s*\(\s*\(*\s*true\s*\)", rest, re.I):
+        return None
+    evidence = " ".join(stmt.split())[:140]
+    if command_name != "SELECT":
+        return Finding(
+            severity="P0",
+            rule_id="RLS002",
+            title=f"Unrestricted {command_name} policy using literal true",
+            file=rpath,
+            line=lnum,
+            evidence=evidence,
+            fix="Replace `true` with an ownership check such as `auth.uid() = user_id`, or restrict it `TO service_role`.",
+        )
+    if names & {"public", "anon"}:
+        return Finding(
+            severity="P2",
+            rule_id="RLS003",
+            title="Public SELECT policy allows anonymous full-table read",
+            file=rpath,
+            line=lnum,
+            evidence=evidence,
+            fix="Confirm this table is intentionally public; otherwise add `TO authenticated` and a tenant/owner filter.",
+        )
+    return None
 
 
 def scan_config_toml(root: Path) -> List[Finding]:
     findings: List[Finding] = []
     for path in iter_files(root):
-        if path.name == "config.toml" and "supabase" in path.parts:
+        if path.name == "config.toml" and (path.parent.name == "supabase"):
             text = path.read_text(encoding="utf-8", errors="ignore")
             rpath = rel_path(path, root)
-            for m in re.finditer(r"verify_jwt\s*=\s*false", text, re.IGNORECASE):
+            for m in re.finditer(r"^[^#\n]*?\bverify_jwt\s*=\s*false", text, re.IGNORECASE | re.MULTILINE):
                 findings.append(Finding(
                     severity="P1",
                     rule_id="EDGE001",
                     title="Edge Function disables gateway JWT verification",
                     file=rpath,
                     line=line_of(text, m.start()),
-                    evidence=m.group(0),
+                    evidence="verify_jwt = false",
                     fix="Verify the function enforces its own signed webhook/HMAC or shared-secret caller guard, or set `verify_jwt = true`.",
                 ))
     return findings
 
 
+JS_TOKENS = re.compile(
+    r"/\*[\s\S]*?\*/|(?<![:\"'`\\])//[^\n]*"
+)
+# A call that really checks who is calling. Names of shared helpers vary, so
+# common verb + noun names such as requireAdmin() or verifySignature() count.
+AUTH_CHECK = re.compile(
+    r"\b(?:getUser|getClaims|jwtVerify|timingSafeEqual|constructEvent(?:Async)?)\s*\("
+    r"|\b(?:require|check|verify|assert|ensure|validate|authenticate|authorize|is|caller)"
+    r"\w*(?:Auth|User|Caller|Admin|Role|Jwt|JWT|Token|Signature|Webhook|Secret|Guard|Request)\w*\s*\(",
+)
+# Reading a credential header from the request, and comparing it to something.
+CRED_HEADER = r"headers\s*\.\s*get\s*\(\s*['\"`](?:authorization|apikey|x-[\w-]*(?:secret|signature|token|key))['\"`]\s*\)"
+HEADER_VAR = re.compile(rf"(?:const|let|var)\s+(\w+)[^=\n]*=\s*[^;\n]*{CRED_HEADER}", re.I)
+
+
+def compares_header(code: str) -> bool:
+    """True if a credential header is compared with a value that is not empty/null."""
+    value = r"(?!\s*(?:null|undefined|''|\"\"|``))\s*[\w`'\"(]"
+    if re.search(rf"{CRED_HEADER}[^;\n]{{0,20}}[!=]==?{value}", code, re.I):
+        return True
+    return any(
+        re.search(rf"\b{re.escape(v)}\b\s*[!=]==?{value}|[!=]==?\s*{re.escape(v)}\b", code)
+        for v in HEADER_VAR.findall(code)
+    )
+
+
 def scan_edge_functions(root: Path) -> List[Finding]:
     findings: List[Finding] = []
     for path in iter_files(root):
-        parts = [p.lower() for p in path.parts]
-        if "functions" in parts and path.name in {"index.ts", "index.js"}:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            rpath = rel_path(path, root)
-            uses_service_role = bool(re.search(r"SUPABASE_SERVICE_ROLE_KEY", text))
-            has_auth_guard = bool(re.search(
-                r"(authorization|getUser\(|verifyWebhook|x-webhook-secret|x-signature|timingSafeEqual|callerGuard|checkAuth)",
-                text,
-                re.IGNORECASE,
+        rpath = rel_path(path, root)
+        parts = [p.lower() for p in Path(rpath).parts]
+        if "functions" not in parts or path.name not in {"index.ts", "index.js", "index.tsx"}:
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        code = JS_TOKENS.sub(lambda m: blank(m.group(0)), text)
+        # An imported helper is not proof that it is called, so drop imports.
+        code = re.sub(r"^\s*import\b[^;]*?from\s*['\"][^'\"]+['\"]", lambda m: blank(m.group(0)), code, flags=re.M)
+        key = re.search(r"SUPABASE_(?:SERVICE_ROLE_KEY|SECRET_KEYS?)", code)
+        # A helper defined here but never called is not a guard either.
+        calls = re.sub(r"\bfunction\s+\w+\s*\(", "function (", code)
+        if key and not AUTH_CHECK.search(calls) and not compares_header(code):
+            reads_header = re.search(CRED_HEADER, code, re.I)
+            findings.append(Finding(
+                severity="P1" if reads_header else "P0",
+                rule_id="EDGE004" if reads_header else "EDGE002",
+                title=(
+                    "Edge Function reads a credential header but no check was found"
+                    if reads_header else
+                    "Edge Function uses the service-role key without a visible auth check"
+                ),
+                file=rpath,
+                line=line_of(code, key.start()),
+                evidence="Uses the service-role key, but no caller check was found in this file.",
+                fix="Reject the request unless a user JWT, webhook signature or shared secret has been verified first.",
             ))
-            if uses_service_role and not has_auth_guard:
-                findings.append(Finding(
-                    severity="P0",
-                    rule_id="EDGE002",
-                    title="Edge Function uses SUPABASE_SERVICE_ROLE_KEY without visible auth guard",
-                    file=rpath,
-                    line=1,
-                    evidence="Uses service_role client without checking Authorization header, getUser(), or webhook signature.",
-                    fix="Fail closed: reject requests missing a valid caller JWT or shared HMAC secret before invoking the service_role client.",
-                ))
-            if re.search(r"Access-Control-Allow-Origin['\"]?\s*[:=]\s*['\"]\*['\"]", text):
-                findings.append(Finding(
-                    severity="P2",
-                    rule_id="EDGE003",
-                    title="Wildcard CORS origin in Edge Function",
-                    file=rpath,
-                    line=1,
-                    evidence="Access-Control-Allow-Origin: '*'",
-                    fix="Restrict CORS origins to your production and staging app domains instead of `*`.",
-                ))
+        if m := re.search(r"Access-Control-Allow-Origin['\"]?\s*[:=,]\s*['\"]\*['\"]", code):
+            findings.append(Finding(
+                severity="P2",
+                rule_id="EDGE003",
+                title="Wildcard CORS origin in Edge Function",
+                file=rpath,
+                line=line_of(code, m.start()),
+                evidence="Access-Control-Allow-Origin: '*'",
+                fix="Restrict CORS origins to your app domains if only your own site calls this function.",
+            ))
     return findings
 
 
